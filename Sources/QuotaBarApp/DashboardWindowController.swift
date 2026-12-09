@@ -9,10 +9,13 @@ final class DashboardWindowController: NSWindowController {
 
     init(store: QuotaStore) {
         self.store = store
-        self.viewModel = DashboardViewModel(initialProvider: store.settings.selectedProvider)
+        let initialProvider = store.settings.activeProviders.contains(store.settings.selectedProvider)
+            ? store.settings.selectedProvider
+            : (store.settings.activeProviders.first ?? .codex)
+        self.viewModel = DashboardViewModel(initialProvider: initialProvider)
         let hostingController = NSHostingController(rootView: DashboardView(store: store, viewModel: viewModel))
         let window = NSWindow(contentViewController: hostingController)
-        window.title = "Usage Report"
+        window.title = "Quota"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
@@ -28,7 +31,8 @@ final class DashboardWindowController: NSWindowController {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func showDashboard() {
+    func showDashboard(section: DashboardSection = .usage) {
+        viewModel.selectedSection = section
         guard let window else { return }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)

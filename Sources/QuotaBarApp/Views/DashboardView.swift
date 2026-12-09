@@ -3,8 +3,23 @@ import Combine
 import QuotaBarCore
 import SwiftUI
 
+enum DashboardSection: String, CaseIterable, Identifiable {
+    case usage = "Usage"
+    case settings = "Settings"
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .usage: return "chart.bar.xaxis"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
 @MainActor
 final class DashboardViewModel: ObservableObject {
+    @Published var selectedSection: DashboardSection = .usage
     @Published var selectedProvider: ProviderID
     @Published var timeRange: DashboardTimeRange = .days7
     @Published var selectedModel: String? = nil
@@ -17,6 +32,9 @@ final class DashboardViewModel: ObservableObject {
     @Published var hoveredIndex: Int? = nil
     /// Refresh icon rotation angle.
     @Published var refreshRotation: Double = 0.0
+    /// True only while a user-initiated disk rescan is in flight.
+    @Published var isManualRescanning: Bool = false
+    let settingsViewModel = SettingsViewModel()
 
     init(initialProvider: ProviderID = .codex) {
         self.selectedProvider = initialProvider
@@ -56,25 +74,42 @@ struct DashboardView: View {
         VStack(spacing: 0) {
             tabBarHeader
             Divider().opacity(0.45)
-            reportCanvas
+
+            switch viewModel.selectedSection {
+            case .usage:
+                reportCanvas
+            case .settings:
+                SettingsView(store: store, viewModel: viewModel.settingsViewModel)
+            }
         }
         .frame(minWidth: 700, minHeight: 520)
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
-            await reload(animated: true)
+            syncSelectedProviderWithEnabled()
+            await reload(animated: true, forceRescan: false)
+        }
+        .onChange(of: store.settings.enabledProviders) { _, _ in
+            syncSelectedProviderWithEnabled()
         }
         .onChange(of: viewModel.selectedProvider) { _, _ in
             viewModel.selectedModel = nil
             viewModel.hoveredIndex = nil
-            Task { await reload(animated: true) }
+            Task { await reload(animated: true, forceRescan: false) }
         }
         .onChange(of: viewModel.timeRange) { _, _ in
             viewModel.hoveredIndex = nil
-            Task { await reload(animated: true) }
+            Task { await reload(animated: true, forceRescan: false) }
         }
         .onChange(of: viewModel.selectedModel) { _, _ in
             viewModel.hoveredIndex = nil
-            Task { await reload(animated: true) }
+            Task { await reload(animated: true, forceRescan: false) }
+        }
+    }
+
+    private func syncSelectedProviderWithEnabled() {
+        let active = store.settings.activeProviders
+        if let first = active.first, !active.contains(viewModel.selectedProvider) {
+            viewModel.selectedProvider = first
         }
     }
 
@@ -88,105 +123,110 @@ struct DashboardView: View {
                 // Breathing room for macOS traffic lights in fullSizeContentView
                 Spacer().frame(width: 68)
 
-                // Clean Pill Tabs: Codex | Antigravity
-                HStack(spacing: 4) {
-                    ProviderTabButton(
-                        provider: .codex,
-                        snapshot: store.snapshot(for: .codex),
-                        isSelected: viewModel.selectedProvider == .codex,
-                        accent: Color(red: 0.14, green: 0.68, blue: 0.46)
-                    ) {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            viewModel.selectedProvider = .codex
-                        }
-                    }
-
-                    ProviderTabButton(
-                        provider: .antigravity,
-                        snapshot: store.snapshot(for: .antigravity),
-                        isSelected: viewModel.selectedProvider == .antigravity,
-                        accent: Color(red: 0.25, green: 0.47, blue: 0.96)
-                    ) {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            viewModel.selectedProvider = .antigravity
-                        }
-                    }
-                }
-                .padding(3)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                // Top-level Section Switcher: Usage | Settings (unified sliding pill)
+                SlidingPillPicker(
+                    options: DashboardSection.allCases,
+                    selection: $viewModel.selectedSection,
+                    label: { $0.rawValue },
+                    icon: { $0.iconName },
+                    segmentWidth: 86,
+                    segmentHeight: 24
+                )
 
                 Spacer()
 
-                // Model Filter Dropdown
-                Menu {
-                    Button {
-                        viewModel.selectedModel = nil
-                    } label: {
-                        HStack {
-                            Text("All Models")
-                            if viewModel.selectedModel == nil {
-                                Image(systemName: "checkmark")
+                if viewModel.selectedSection == .usage && !store.settings.activeProviders.isEmpty {
+                    // Model Filter Dropdown (matching 30pt height & pill surface)
+                    Menu {
+                        Button {
+                            viewModel.selectedModel = nil
+                        } label: {
+                            HStack {
+                                Text("All Models")
+                                if viewModel.selectedModel == nil {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
-                    }
-                    if !analytics.availableModels.isEmpty {
-                        Divider()
-                        ForEach(analytics.availableModels, id: \.self) { model in
-                            Button {
-                                viewModel.selectedModel = model
-                            } label: {
-                                HStack {
-                                    Text(model)
-                                    if viewModel.selectedModel == model {
-                                        Image(systemName: "checkmark")
+                        if !analytics.availableModels.isEmpty {
+                            Divider()
+                            ForEach(analytics.availableModels, id: \.self) { model in
+                                Button {
+                                    viewModel.selectedModel = model
+                                } label: {
+                                    HStack {
+                                        Text(model)
+                                        if viewModel.selectedModel == model {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "line.3.horizontal.decrease")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(viewModel.selectedModel == nil ? .secondary : accentColor)
+                            Text(viewModel.selectedModel ?? "All Models")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 135, alignment: .leading)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.07), lineWidth: 0.75)
+                        )
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "line.3.horizontal.decrease")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(viewModel.selectedModel == nil ? .secondary : accentColor)
-                        Text(viewModel.selectedModel ?? "All Models")
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 135, alignment: .leading)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
 
-                // Day / Week / Month — static-width buttons with pure horizontal slide
-                TimeRangeSlider(selection: $viewModel.timeRange)
+                    // Day / Week / Month — unified sliding pill
+                    SlidingPillPicker(
+                        options: DashboardTimeRange.allCases,
+                        selection: $viewModel.timeRange,
+                        label: { $0.rawValue },
+                        segmentWidth: 56,
+                        segmentHeight: 24
+                    )
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.55)) {
-                        viewModel.refreshRotation += 360
-                    }
-                    Task {
-                        await reload(animated: true)
-                    }
-                } label: {
-                    if store.isLoadingAnalytics {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(width: 14, height: 14)
-                    } else {
+                    // Fixed-size non-blinking Refresh Button matching toolbar pill height & surface
+                    Button {
+                        guard !viewModel.isManualRescanning else { return }
+                        withAnimation(.easeInOut(duration: 0.55)) {
+                            viewModel.refreshRotation += 360
+                        }
+                        Task {
+                            viewModel.isManualRescanning = true
+                            await reload(animated: true, forceRescan: true)
+                            viewModel.isManualRescanning = false
+                        }
+                    } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .rotationEffect(.degrees(viewModel.refreshRotation))
                     }
+                    .buttonStyle(SubtlePillButtonStyle(height: 30, horizontalPadding: 0, minWidth: 30, cornerRadius: 8))
+                    .help("Rescan local token logs")
+                } else if viewModel.selectedSection == .settings {
+                    Button {
+                        Task { await store.refreshAll() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text(store.isRefreshing ? "Refreshing…" : "Refresh Agents")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    }
+                    .buttonStyle(SubtlePillButtonStyle(height: 30, horizontalPadding: 11, cornerRadius: 8))
+                    .disabled(store.isRefreshing || store.settings.activeProviders.isEmpty)
+                    .help("Poll all enabled agents now")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.isLoadingAnalytics)
-                .help("Rescan local token logs")
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
@@ -199,8 +239,13 @@ struct DashboardView: View {
     private var reportCanvas: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                chartReportCard
-                modelsReportCard
+                if store.settings.activeProviders.isEmpty {
+                    noEnabledAgentsCard
+                } else {
+                    providerSwitcherRow
+                    chartReportCard
+                    modelsReportCard
+                }
             }
             .padding(.horizontal, 24)
             .padding(.top, 18)
@@ -208,6 +253,66 @@ struct DashboardView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var providerSwitcherRow: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(store.settings.activeProviders) { provider in
+                    let tabAccent = provider == .codex
+                        ? Color(red: 0.14, green: 0.68, blue: 0.46)
+                        : Color(red: 0.25, green: 0.47, blue: 0.96)
+                    ProviderTabButton(
+                        provider: provider,
+                        snapshot: store.snapshot(for: provider),
+                        isSelected: viewModel.selectedProvider == provider,
+                        accent: tabAccent
+                    ) {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            viewModel.selectedProvider = provider
+                        }
+                    }
+                }
+            }
+            .padding(3)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            Spacer()
+
+            Text(headerSubtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var noEnabledAgentsCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("No Agents Enabled")
+                .font(.headline)
+            Text("Enable Codex or Antigravity in Settings to track quota and view token usage analytics.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Button("Open Settings") {
+                withAnimation(.snappy(duration: 0.2)) {
+                    viewModel.selectedSection = .settings
+                }
+            }
+            .buttonStyle(AccentPillButtonStyle(height: 30, horizontalPadding: 14, cornerRadius: 8))
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 64)
+        .padding(.horizontal, 24)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
+        )
     }
 
     // MARK: - Main Report Card (Hero Stat + Bottom-Up Bar Chart + Composition Bar)
@@ -420,7 +525,7 @@ struct DashboardView: View {
         return Double(sum) / Double(active.count)
     }
 
-    private func reload(animated: Bool) async {
+    private func reload(animated: Bool, forceRescan: Bool = false) async {
         viewModel.reloadToken += 1
         let myToken = viewModel.reloadToken
 
@@ -435,7 +540,8 @@ struct DashboardView: View {
         await store.loadAnalytics(
             timeRange: viewModel.timeRange,
             providerFilter: viewModel.providerFilter,
-            modelFilter: viewModel.selectedModel
+            modelFilter: viewModel.selectedModel,
+            forceRescan: forceRescan
         )
 
         guard myToken == viewModel.reloadToken else { return }
@@ -851,51 +957,6 @@ private struct ModelsLoadingSkeletonView: View {
                     .stroke(Color.primary.opacity(0.07), lineWidth: 1)
             )
         }
-    }
-}
-
-// MARK: - Static-Width Sliding Range Control
-
-private struct TimeRangeSlider: View {
-    @Binding var selection: DashboardTimeRange
-
-    private let ranges = DashboardTimeRange.allCases
-    private let segmentWidth: CGFloat = 56
-    private let segmentHeight: CGFloat = 24
-
-    private var selectedIndex: Int {
-        ranges.firstIndex(of: selection) ?? 0
-    }
-
-    var body: some View {
-        ZStack(alignment: .leading) {
-            // Sliding highlight pill — static width, pure horizontal slide (no scale/stretch)
-            RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
-                .frame(width: segmentWidth, height: segmentHeight)
-                .offset(x: CGFloat(selectedIndex) * segmentWidth)
-                .animation(.spring(response: 0.26, dampingFraction: 0.86), value: selectedIndex)
-
-            HStack(spacing: 0) {
-                ForEach(ranges) { range in
-                    let isSelected = (selection == range)
-                    Button {
-                        selection = range
-                    } label: {
-                        Text(range.rawValue)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? .primary : .secondary)
-                            .frame(width: segmentWidth, height: segmentHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(3)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .fixedSize()
     }
 }
 

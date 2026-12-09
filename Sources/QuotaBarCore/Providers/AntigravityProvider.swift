@@ -15,6 +15,10 @@ public enum AntigravityProvider {
 
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
+                if let authBlocked = checkAuthViaModels(binaryPath: binary, now: now) {
+                    continuation.resume(returning: authBlocked)
+                    return
+                }
                 let snap = queryAgyUsageViaPTY(binaryPath: binary, now: now)
                 continuation.resume(returning: snap)
             }
@@ -195,20 +199,10 @@ public enum AntigravityProvider {
         }
 
         if deduped.isEmpty {
-            let fullLower = cleaned.lowercased()
-            // `agy` briefly prints "You are currently not signed in. ⣷ Signing in..." on EVERY launch
-            // while restoring its saved OAuth session. Only report `.needsAuth` when it is NOT
-            // auto-signing in (or explicitly asks for interactive browser sign-in).
-            let isAutoSigningIn = fullLower.contains("signing in...")
-            let needsInteractiveLogin = fullLower.contains("press enter") ||
-                fullLower.contains("open your browser") ||
-                fullLower.contains("sign in with google") ||
-                (!isAutoSigningIn && (fullLower.contains("currently not signed in") || fullLower.contains("authenticate")))
-
-            if accountEmail == nil && needsInteractiveLogin {
+            if accountEmail == nil && detectInteractiveAuthPrompt(in: cleaned) {
                 return ProviderSnapshot(
                     provider: .antigravity,
-                    status: .needsAuth(message: "Run `agy` once in Terminal to sign in."),
+                    status: .needsAuth(message: "Sign in to Antigravity CLI to refresh usage."),
                     binaryPath: binaryPath,
                     updatedAt: now
                 )
@@ -363,6 +357,97 @@ public enum AntigravityProvider {
         return "agy-\(g)-\(l)-\(index)"
     }
 
+    // MARK: - Auth Detection Helpers
+
+    /// Returns `true` when non-interactive `agy models` output indicates the CLI is not signed in.
+    public static func isModelsOutputUnauthenticated(_ rawOutput: String) -> Bool {
+        let lower = stripANSI(rawOutput).lowercased()
+        let markers = [
+            "please sign in",
+            "not logged in",
+            "not signed in",
+            "authentication required",
+            "launch the cli without arguments to sign in",
+            "unauthenticated"
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
+
+    /// Returns `true` when cleaned TUI output shows an interactive sign-in / OAuth / paste-code prompt.
+    /// Does NOT trigger on the transient startup banner ("You are currently not signed in. ⣷ Signing in...").
+    public static func detectInteractiveAuthPrompt(in cleanedOutput: String) -> Bool {
+        let fullLower = cleanedOutput.lowercased()
+        let isAutoSigningIn = fullLower.contains("signing in...")
+
+        let explicitInteractiveMarkers = [
+            "press enter",
+            "open your browser",
+            "sign in with google",
+            "google oauth",
+            "select your login method",
+            "choose your sign-in method",
+            "other sign-in options",
+            "use a google cloud project",
+            "continue with google cloud",
+            "authorization code",
+            "paste the code",
+            "paste this code",
+            "enter the code",
+            "please sign in",
+            "not logged into antigravity",
+            "authentication required",
+            "token exchange failed"
+        ]
+        if explicitInteractiveMarkers.contains(where: { fullLower.contains($0) }) {
+            return true
+        }
+        return !isAutoSigningIn && (fullLower.contains("currently not signed in") || fullLower.contains("authenticate"))
+    }
+
+    // MARK: - Non-Interactive Auth Pre-Check (`agy models`)
+
+    /// Checks whether `agy` has an active session without opening a browser or triggering OAuth.
+    /// Returns a `.needsAuth` snapshot if unauthenticated, or `nil` to proceed with `/usage` query.
+    private static func checkAuthViaModels(binaryPath: String, now: Date) -> ProviderSnapshot? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binaryPath)
+        process.arguments = ["models"]
+        process.standardInput = FileHandle.nullDevice
+
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = outPipe
+
+        do {
+            try process.run()
+        } catch {
+            QuotaLogger.warning("agy models pre-check failed to launch: \(error.localizedDescription)", category: "agy")
+            return nil
+        }
+
+        let timeoutWork = DispatchWorkItem {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6.0, execute: timeoutWork)
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        timeoutWork.cancel()
+
+        let output = String(decoding: data, as: UTF8.self)
+        if isModelsOutputUnauthenticated(output) {
+            QuotaLogger.warning("agy models pre-check reported unauthenticated; skipping PTY /usage to avoid auto-OAuth.", category: "agy")
+            return ProviderSnapshot(
+                provider: .antigravity,
+                status: .needsAuth(message: "Sign in to Antigravity CLI to refresh usage."),
+                binaryPath: binaryPath,
+                updatedAt: now
+            )
+        }
+        return nil
+    }
+
     // MARK: - POSIX PTY Runner for `agy`
 
     private static func queryAgyUsageViaPTY(binaryPath: String, now: Date) -> ProviderSnapshot {
@@ -371,6 +456,7 @@ public enum AntigravityProvider {
         var winSize = winsize(ws_row: 50, ws_col: 140, ws_xpixel: 0, ws_ypixel: 0)
 
         guard openpty(&masterFD, &slaveFD, nil, nil, &winSize) == 0 else {
+            QuotaLogger.error("Failed to allocate PTY for agy CLI.", category: "agy")
             return ProviderSnapshot(
                 provider: .antigravity,
                 status: .error(message: "Failed to allocate PTY for agy CLI."),
@@ -396,6 +482,7 @@ public enum AntigravityProvider {
         } catch {
             close(masterFD)
             close(slaveFD)
+            QuotaLogger.error("Failed to launch agy: \(error.localizedDescription)", category: "agy")
             return ProviderSnapshot(
                 provider: .antigravity,
                 status: .error(message: "Failed to launch agy: \(error.localizedDescription)"),
@@ -442,19 +529,26 @@ public enum AntigravityProvider {
         var sentUsage = false
         var retriedUsage = false
         var usageSentAt: Date?
+        var abortedForAuth = false
 
         while Date().timeIntervalSince(start) < 18.0 {
             drainAvailable()
             let currentText = String(decoding: collected, as: UTF8.self)
             let stripped = stripANSI(currentText)
             let lower = stripped.lowercased()
-            let elapsed = Date().timeIntervalSince(start)
 
-            // Wait until the TUI finishes signing in (renders `@` and `? for shortcuts`) before sending `/usage`.
-            // If `agy` is still auto-signing in (e.g., slow wake-from-sleep), give it up to 8s before fallback.
+            // Defense in depth: if agy shows an interactive login screen, abort immediately
+            // without ever sending Enter (`\r`), so OAuth is strictly manual.
+            if !sentUsage && detectInteractiveAuthPrompt(in: stripped) {
+                QuotaLogger.warning("Detected interactive agy sign-in prompt in PTY; aborting without sending input.", category: "agy")
+                abortedForAuth = true
+                break
+            }
+
+            // Only send `/usage` once the TUI prompt is genuinely ready (`@` and `? for shortcuts`).
+            // Never blindly send `\r` on a fallback timer, which would trigger OAuth on the login screen.
             let promptReady = lower.contains("@") && lower.contains("? for shortcuts")
-            let fallbackWait: TimeInterval = lower.contains("signing in") ? 8.0 : 4.0
-            if !sentUsage && (promptReady || elapsed > fallbackWait) {
+            if !sentUsage && promptReady {
                 writePTY("/usage\r")
                 sentUsage = true
                 usageSentAt = Date()
@@ -485,16 +579,32 @@ public enum AntigravityProvider {
             usleep(150_000)
         }
 
-        // Press Esc first so `agy` closes `/usage` and renders the header plan badge, e.g. `(Google AI Ultra)`
-        writePTY("\u{001B}")
-        let escSentAt = Date()
-        while Date().timeIntervalSince(escSentAt) < 3.5 {
-            usleep(150_000)
-            drainAvailable()
-            let strippedNow = stripANSI(String(decoding: collected, as: UTF8.self))
-            if strippedNow.components(separatedBy: .newlines).contains(where: { extractPlanTier(from: $0) != nil }) {
-                break
+        if abortedForAuth {
+            // Exit cleanly without pressing Enter
+            writePTY("\u{0003}")
+            usleep(50_000)
+            return ProviderSnapshot(
+                provider: .antigravity,
+                status: .needsAuth(message: "Sign in to Antigravity CLI to refresh usage."),
+                binaryPath: binaryPath,
+                updatedAt: now
+            )
+        }
+
+        if sentUsage {
+            // Press Esc first so `agy` closes `/usage` and renders the header plan badge, e.g. `(Google AI Ultra)`
+            writePTY("\u{001B}")
+            let escSentAt = Date()
+            while Date().timeIntervalSince(escSentAt) < 3.5 {
+                usleep(150_000)
+                drainAvailable()
+                let strippedNow = stripANSI(String(decoding: collected, as: UTF8.self))
+                if strippedNow.components(separatedBy: .newlines).contains(where: { extractPlanTier(from: $0) != nil }) {
+                    break
+                }
             }
+        } else {
+            QuotaLogger.warning("agy TUI prompt never became ready within timeout; exiting without sending /usage.", category: "agy")
         }
 
         // Exit CLI cleanly (Ctrl+D Ctrl+D)
@@ -503,6 +613,14 @@ public enum AntigravityProvider {
         drainAvailable()
 
         let finalOutput = String(decoding: collected, as: UTF8.self)
-        return parseUsageOutput(finalOutput, binaryPath: binaryPath, now: now)
+        let snapshot = parseUsageOutput(finalOutput, binaryPath: binaryPath, now: now)
+        if case .error(let msg) = snapshot.status {
+            QuotaLogger.warning("agy /usage parse ended in error: \(msg)", category: "agy")
+        } else if case .needsAuth(let msg) = snapshot.status {
+            QuotaLogger.warning("agy /usage parse reported needsAuth: \(msg)", category: "agy")
+        } else if snapshot.status == .ready {
+            QuotaLogger.info("agy /usage succeeded (\(snapshot.windows.count) windows, plan=\(snapshot.planLabel ?? "nil"))", category: "agy")
+        }
+        return snapshot
     }
 }

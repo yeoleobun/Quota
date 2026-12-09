@@ -203,44 +203,55 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(statusHeader)
         menu.addItem(.separator())
 
-        // 2. Agent Sections (Codex & Antigravity)
-        let providers = store.settings.providerOrder
+        // 2. Enabled Agent Sections (Codex & Antigravity)
+        let providers = store.settings.activeProviders
         let now = Date()
 
-        for (index, providerID) in providers.enumerated() {
-            let snap = store.snapshot(for: providerID)
-            let isSelected = (store.settings.selectedProvider == providerID)
-
-            // Selectable Agent Header Row with native ✓, email subtitle, and plan NSMenuItemBadge
-            let agentItem = NSMenuItem(
-                title: providerID.displayName,
-                action: #selector(handleSelectProvider(_:)),
+        if providers.isEmpty {
+            let emptyAgentsItem = NSMenuItem(
+                title: "No agents enabled — open Settings…",
+                action: #selector(handleOpenSettings(_:)),
                 keyEquivalent: ""
             )
-            agentItem.target = self
-            agentItem.representedObject = providerID.rawValue
-            agentItem.state = isSelected ? .on : .off
-            agentItem.isEnabled = true
+            emptyAgentsItem.target = self
+            emptyAgentsItem.isEnabled = true
+            menu.addItem(emptyAgentsItem)
+        } else {
+            for (index, providerID) in providers.enumerated() {
+                let snap = store.snapshot(for: providerID)
+                let isSelected = (store.settings.selectedProvider == providerID)
 
-            if let email = snap.accountEmail, !email.isEmpty {
-                agentItem.subtitle = email
-            }
-            if let plan = snap.planLabel, !plan.isEmpty {
-                agentItem.badge = NSMenuItemBadge(string: plan)
-            }
-            menu.addItem(agentItem)
+                // Selectable Agent Header Row with native ✓, email subtitle, and plan NSMenuItemBadge
+                let agentItem = NSMenuItem(
+                    title: providerID.displayName,
+                    action: #selector(handleSelectProvider(_:)),
+                    keyEquivalent: ""
+                )
+                agentItem.target = self
+                agentItem.representedObject = providerID.rawValue
+                agentItem.state = isSelected ? .on : .off
+                agentItem.isEnabled = true
 
-            // Agent Quota Windows / Status
-            appendQuotaRows(for: snap, now: now)
+                if let email = snap.accountEmail, !email.isEmpty {
+                    agentItem.subtitle = email
+                }
+                if let plan = snap.planLabel, !plan.isEmpty {
+                    agentItem.badge = NSMenuItemBadge(string: plan)
+                }
+                menu.addItem(agentItem)
 
-            if index < providers.count - 1 {
-                menu.addItem(.separator())
+                // Agent Quota Windows / Status
+                appendQuotaRows(for: snap, now: now)
+
+                if index < providers.count - 1 {
+                    menu.addItem(.separator())
+                }
             }
         }
 
         menu.addItem(.separator())
 
-        // 2.5 Usage & Token Dashboard
+        // 2.5 Usage Dashboard & Settings
         let dashboardItem = NSMenuItem(
             title: "Usage Dashboard…",
             action: #selector(handleOpenDashboard(_:)),
@@ -251,43 +262,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         dashboardItem.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "Usage Dashboard")
         menu.addItem(dashboardItem)
 
-        menu.addItem(.separator())
-
-        // 3. Weekly Watermark Dot Toggle + Refresh Interval Submenu
-        let indicatorItem = NSMenuItem(
-            title: "Weekly indicator",
-            action: #selector(handleToggleWeeklyIndicator(_:)),
-            keyEquivalent: ""
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(handleOpenSettings(_:)),
+            keyEquivalent: ","
         )
-        indicatorItem.target = self
-        indicatorItem.isEnabled = true
-        indicatorItem.state = store.settings.showWeeklyIndicator ? .on : .off
-        menu.addItem(indicatorItem)
-
-        let refreshItem = NSMenuItem(title: "Refresh", action: nil, keyEquivalent: "")
-        refreshItem.isEnabled = true
-        refreshItem.badge = NSMenuItemBadge(string: "\(store.settings.refreshIntervalMinutes)m")
-
-        let refreshSubmenu = NSMenu(title: "Refresh")
-        refreshSubmenu.autoenablesItems = false
-        for mins in [2, 5, 15, 30] {
-            let subItem = NSMenuItem(
-                title: "\(mins)m",
-                action: #selector(handleSelectRefreshInterval(_:)),
-                keyEquivalent: ""
-            )
-            subItem.target = self
-            subItem.tag = mins
-            subItem.isEnabled = true
-            subItem.state = (store.settings.refreshIntervalMinutes == mins) ? .on : .off
-            refreshSubmenu.addItem(subItem)
-        }
-        refreshItem.submenu = refreshSubmenu
-        menu.addItem(refreshItem)
-
-        appendUpdateMenuItem()
+        settingsItem.target = self
+        settingsItem.isEnabled = true
+        settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
+        menu.addItem(settingsItem)
 
         menu.addItem(.separator())
+
+        // 3. Update Notification (when available) + Quit
+        appendUpdateMenuItem()
 
         // 4. Quit Item
         let quitItem = NSMenuItem(
@@ -340,10 +328,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         case .needsAuth(let message):
             appendWarningItems(for: snap, message: message)
 
-        case .error:
+        case .error(let message):
             appendWarningItems(
                 for: snap,
-                message: "Refresh failed (auth may be outdated or temporary error)."
+                message: QuotaStore.conciseErrorWarning(from: message)
             )
         }
     }
@@ -397,7 +385,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private var statusHeaderTitle: String {
-        let dates = ProviderID.allCases.compactMap { store.snapshot(for: $0).updatedAt }
+        let active = store.settings.activeProviders
+        guard !active.isEmpty else {
+            return "Quota · No agents enabled"
+        }
+        let dates = active.compactMap { store.snapshot(for: $0).updatedAt }
         guard let latest = dates.max() else {
             return "Quota · Loading…"
         }
@@ -416,28 +408,25 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     // MARK: - Native NSMenu Actions
 
-    @objc private func handleOpenDashboard(_ sender: NSMenuItem) {
+    private func openMainWindow(section: DashboardSection) {
         if dashboardWindowController == nil {
             dashboardWindowController = DashboardWindowController(store: store)
         }
-        dashboardWindowController?.showDashboard()
+        dashboardWindowController?.showDashboard(section: section)
+    }
+
+    @objc private func handleOpenDashboard(_ sender: NSMenuItem) {
+        openMainWindow(section: .usage)
+    }
+
+    @objc private func handleOpenSettings(_ sender: NSMenuItem) {
+        openMainWindow(section: .settings)
     }
 
     @objc private func handleSelectProvider(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let provider = ProviderID(rawValue: raw) else { return }
         store.settings.selectedProvider = provider
-    }
-
-    @objc private func handleToggleWeeklyIndicator(_ sender: NSMenuItem) {
-        store.settings.showWeeklyIndicator.toggle()
-    }
-
-    @objc private func handleSelectRefreshInterval(_ sender: NSMenuItem) {
-        let mins = sender.tag
-        if mins > 0 {
-            store.settings.refreshIntervalMinutes = mins
-        }
     }
 
     @objc private func handleRetryRefresh(_ sender: NSMenuItem) {

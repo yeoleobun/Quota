@@ -162,26 +162,38 @@ public struct ProviderSnapshot: Codable, Equatable, Identifiable, Sendable {
 
 public struct AppSettings: Codable, Equatable, Sendable {
     public var providerOrder: [ProviderID]
+    public var enabledProviders: [ProviderID]
     public var selectedProvider: ProviderID
     public var showWeeklyIndicator: Bool
     public var refreshIntervalMinutes: Int
     public var customCodexPath: String
     public var customAgyPath: String
+    public var loggingEnabled: Bool
+    public var logMaxSizeMB: Int
+    public var logMaxBackups: Int
 
     public init(
         providerOrder: [ProviderID] = ProviderID.allCases,
+        enabledProviders: [ProviderID] = ProviderID.allCases,
         selectedProvider: ProviderID = .codex,
         showWeeklyIndicator: Bool = true,
         refreshIntervalMinutes: Int = 5,
         customCodexPath: String = "",
-        customAgyPath: String = ""
+        customAgyPath: String = "",
+        loggingEnabled: Bool = true,
+        logMaxSizeMB: Int = 1,
+        logMaxBackups: Int = 3
     ) {
         self.providerOrder = Self.normalizedOrder(providerOrder)
+        self.enabledProviders = Self.normalizedEnabled(enabledProviders)
         self.selectedProvider = selectedProvider
         self.showWeeklyIndicator = showWeeklyIndicator
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.customCodexPath = customCodexPath
         self.customAgyPath = customAgyPath
+        self.loggingEnabled = loggingEnabled
+        self.logMaxSizeMB = max(1, logMaxSizeMB)
+        self.logMaxBackups = max(1, logMaxBackups)
     }
 
     public init(from decoder: Decoder) throws {
@@ -189,11 +201,38 @@ public struct AppSettings: Codable, Equatable, Sendable {
         let decodedOrder = try c.decodeIfPresent([ProviderID].self, forKey: .providerOrder) ?? ProviderID.allCases
         let normalized = Self.normalizedOrder(decodedOrder)
         self.providerOrder = normalized
+        let decodedEnabled = try c.decodeIfPresent([ProviderID].self, forKey: .enabledProviders) ?? ProviderID.allCases
+        self.enabledProviders = Self.normalizedEnabled(decodedEnabled)
         self.selectedProvider = try c.decodeIfPresent(ProviderID.self, forKey: .selectedProvider) ?? normalized[0]
         self.showWeeklyIndicator = try c.decodeIfPresent(Bool.self, forKey: .showWeeklyIndicator) ?? true
         self.refreshIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .refreshIntervalMinutes) ?? 5
         self.customCodexPath = try c.decodeIfPresent(String.self, forKey: .customCodexPath) ?? ""
         self.customAgyPath = try c.decodeIfPresent(String.self, forKey: .customAgyPath) ?? ""
+        self.loggingEnabled = try c.decodeIfPresent(Bool.self, forKey: .loggingEnabled) ?? true
+        self.logMaxSizeMB = max(1, try c.decodeIfPresent(Int.self, forKey: .logMaxSizeMB) ?? 1)
+        self.logMaxBackups = max(1, try c.decodeIfPresent(Int.self, forKey: .logMaxBackups) ?? 3)
+    }
+
+    public func isProviderEnabled(_ provider: ProviderID) -> Bool {
+        enabledProviders.contains(provider)
+    }
+
+    public var activeProviders: [ProviderID] {
+        providerOrder.filter { enabledProviders.contains($0) }
+    }
+
+    public func customPath(for provider: ProviderID) -> String {
+        switch provider {
+        case .codex: return customCodexPath
+        case .antigravity: return customAgyPath
+        }
+    }
+
+    public mutating func setCustomPath(_ path: String, for provider: ProviderID) {
+        switch provider {
+        case .codex: customCodexPath = path
+        case .antigravity: customAgyPath = path
+        }
     }
 
     public static func normalizedOrder(_ raw: [ProviderID]) -> [ProviderID] {
@@ -203,6 +242,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
         for fallback in ProviderID.allCases where !result.contains(fallback) {
             result.append(fallback)
+        }
+        return result
+    }
+
+    public static func normalizedEnabled(_ raw: [ProviderID]) -> [ProviderID] {
+        var result: [ProviderID] = []
+        for item in raw where !result.contains(item) {
+            result.append(item)
         }
         return result
     }

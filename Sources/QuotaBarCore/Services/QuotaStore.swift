@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import ServiceManagement
 
 public enum QuotaAlertLevel: Sendable {
     case normal
@@ -16,8 +17,15 @@ public final class QuotaStore: ObservableObject {
     ]
     @Published public var settings: AppSettings {
         didSet {
+            QuotaLogger.configure(
+                enabled: settings.loggingEnabled,
+                maxSizeMB: settings.logMaxSizeMB,
+                maxBackups: settings.logMaxBackups
+            )
             persistSettings()
-            reschedulePollingTimer()
+            if oldValue.refreshIntervalMinutes != settings.refreshIntervalMinutes {
+                reschedulePollingTimer()
+            }
         }
     }
     @Published public private(set) var isRefreshing: Bool = false
@@ -25,12 +33,17 @@ public final class QuotaStore: ObservableObject {
     @Published public private(set) var updateState: AppUpdateState = .idle
     @Published public private(set) var analytics: DashboardAnalytics = .empty()
     @Published public private(set) var isLoadingAnalytics: Bool = false
+    @Published public private(set) var launchAtLoginEnabled: Bool = false
 
     private let tokenScanner = TokenLogScanner()
+    private var cachedTokenEvents: [TokenUsageEvent]?
+    private var cachedTokenCutoff: Date?
 
     private var pollTimer: Timer?
     private var clockTimer: Timer?
     private var updateTimer: Timer?
+    private var retryTimers: [ProviderID: Timer] = [:]
+    private var consecutiveErrorCounts: [ProviderID: Int] = [:]
 
     private static var configDirectoryURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -47,7 +60,15 @@ public final class QuotaStore: ObservableObject {
     }
 
     public init() {
-        self.settings = Self.loadSettings()
+        let loaded = Self.loadSettings()
+        self.settings = loaded
+        QuotaLogger.configure(
+            enabled: loaded.loggingEnabled,
+            maxSizeMB: loaded.logMaxSizeMB,
+            maxBackups: loaded.logMaxBackups
+        )
+        self.launchAtLoginEnabled = Self.readLaunchAtLoginStatus()
+        QuotaLogger.info("QuotaStore initialized (refreshInterval=\(loaded.refreshIntervalMinutes)m, enabled=\(loaded.enabledProviders.map(\.rawValue).joined(separator: ",")))", category: "store")
         if let cached = Self.loadCachedSnapshots() {
             for (k, v) in cached {
                 self.snapshots[k] = v
@@ -72,67 +93,284 @@ public final class QuotaStore: ObservableObject {
 
     public func refreshAll() async {
         guard !isRefreshing else { return }
+        let active = settings.activeProviders
+        cancelAllRetryTimers()
+        guard !active.isEmpty else {
+            now = Date()
+            return
+        }
+
         isRefreshing = true
         now = Date()
 
+        let codexEnabled = active.contains(.codex)
+        let agyEnabled = active.contains(.antigravity)
         let codexPath = settings.customCodexPath
         let agyPath = settings.customAgyPath
         let fetchTime = Date()
 
-        async let codexSnap = CodexProvider.fetchSnapshot(customPath: codexPath, now: fetchTime)
-        async let agySnap = AntigravityProvider.fetchSnapshot(customPath: agyPath, now: fetchTime)
+        async let codexSnap: ProviderSnapshot? = codexEnabled
+            ? CodexProvider.fetchSnapshot(customPath: codexPath, now: fetchTime)
+            : nil
+        async let agySnap: ProviderSnapshot? = agyEnabled
+            ? AntigravityProvider.fetchSnapshot(customPath: agyPath, now: fetchTime)
+            : nil
 
         let (cResult, aResult) = await (codexSnap, agySnap)
 
-        snapshots[.codex] = Self.mergeSnapshot(previous: snapshots[.codex], incoming: cResult)
-        snapshots[.antigravity] = Self.mergeSnapshot(previous: snapshots[.antigravity], incoming: aResult)
+        if let cResult { applyFetchResult(cResult) }
+        if let aResult { applyFetchResult(aResult) }
+
         now = Date()
         isRefreshing = false
         persistCache()
     }
 
+    /// Refreshes a single provider (used by exponential-backoff retries and manual per-agent refresh).
+    public func refreshProvider(_ provider: ProviderID) async {
+        guard settings.isProviderEnabled(provider) else { return }
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        retryTimers[provider]?.invalidate()
+        retryTimers[provider] = nil
+        now = Date()
+
+        let fetchTime = Date()
+        let result: ProviderSnapshot
+        switch provider {
+        case .codex:
+            result = await CodexProvider.fetchSnapshot(customPath: settings.customCodexPath, now: fetchTime)
+        case .antigravity:
+            result = await AntigravityProvider.fetchSnapshot(customPath: settings.customAgyPath, now: fetchTime)
+        }
+
+        applyFetchResult(result)
+
+        now = Date()
+        isRefreshing = false
+        persistCache()
+    }
+
+    // MARK: - Agent Configuration Helpers
+
+    public func setProviderEnabled(_ provider: ProviderID, enabled: Bool) {
+        var updated = settings
+        if enabled {
+            if !updated.enabledProviders.contains(provider) {
+                updated.enabledProviders.append(provider)
+            }
+            if !updated.isProviderEnabled(updated.selectedProvider) {
+                updated.selectedProvider = provider
+            }
+        } else {
+            updated.enabledProviders.removeAll { $0 == provider }
+            retryTimers[provider]?.invalidate()
+            retryTimers[provider] = nil
+            consecutiveErrorCounts[provider] = 0
+            if updated.selectedProvider == provider, let fallback = updated.activeProviders.first {
+                updated.selectedProvider = fallback
+            }
+        }
+        settings = updated
+
+        if enabled {
+            Task { @MainActor [weak self] in
+                await self?.refreshProvider(provider)
+            }
+        }
+    }
+
+    public func updateCustomPath(_ path: String, for provider: ProviderID) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard settings.customPath(for: provider) != trimmed else { return }
+        var updated = settings
+        updated.setCustomPath(trimmed, for: provider)
+        settings = updated
+
+        if settings.isProviderEnabled(provider) {
+            Task { @MainActor [weak self] in
+                await self?.refreshProvider(provider)
+            }
+        }
+    }
+
+    public func detectedBinaryPath(for provider: ProviderID) -> String? {
+        switch provider {
+        case .codex:
+            return BinaryLocator.findCodex(customPath: "")
+        case .antigravity:
+            return BinaryLocator.findAgy(customPath: "")
+        }
+    }
+
+    public func resolvedBinaryPath(for provider: ProviderID) -> String? {
+        switch provider {
+        case .codex:
+            return BinaryLocator.findCodex(customPath: settings.customCodexPath)
+        case .antigravity:
+            return BinaryLocator.findAgy(customPath: settings.customAgyPath)
+        }
+    }
+
+    private func applyFetchResult(_ result: ProviderSnapshot) {
+        Self.logFetchResult(result)
+        let provider = result.provider
+        snapshots[provider] = Self.mergeSnapshot(previous: snapshots[provider], incoming: result)
+
+        switch result.status {
+        case .error:
+            let count = (consecutiveErrorCounts[provider] ?? 0) + 1
+            consecutiveErrorCounts[provider] = count
+            scheduleExponentialBackoffRetry(for: provider, failureCount: count)
+        case .ready, .needsAuth, .cliMissing:
+            consecutiveErrorCounts[provider] = 0
+            retryTimers[provider]?.invalidate()
+            retryTimers[provider] = nil
+        case .idle, .loading:
+            break
+        }
+    }
+
+    private func cancelAllRetryTimers() {
+        for timer in retryTimers.values {
+            timer.invalidate()
+        }
+        retryTimers.removeAll()
+    }
+
+    private func scheduleExponentialBackoffRetry(for provider: ProviderID, failureCount: Int) {
+        retryTimers[provider]?.invalidate()
+        let pollSeconds = TimeInterval(max(1, settings.refreshIntervalMinutes) * 60)
+        let delay = Self.retryBackoffSeconds(forFailureCount: failureCount, maxIntervalSeconds: pollSeconds)
+        QuotaLogger.info(
+            "Scheduling \(provider.rawValue) retry #\(failureCount) in \(Int(delay))s (exponential backoff)",
+            category: "store"
+        )
+        retryTimers[provider] = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshProvider(provider)
+            }
+        }
+    }
+
+    /// Exponential backoff schedule for transient `.error` retries:
+    /// 1st failure -> 15s, 2nd -> 30s, 3rd -> 60s, 4th -> 120s, 5th+ -> capped at min(300s, pollInterval).
+    public nonisolated static func retryBackoffSeconds(
+        forFailureCount count: Int,
+        maxIntervalSeconds: TimeInterval = 300
+    ) -> TimeInterval {
+        guard count > 0 else { return 0 }
+        let base: TimeInterval = 15
+        let exponent = min(count - 1, 5)
+        let raw = base * pow(2.0, Double(exponent))
+        let cap = min(300.0, max(base, maxIntervalSeconds))
+        return min(raw, cap)
+    }
+
+    private nonisolated static func logFetchResult(_ snap: ProviderSnapshot) {
+        let name = snap.provider.rawValue
+        switch snap.status {
+        case .ready:
+            QuotaLogger.info("\(name) refresh ok (\(snap.windows.count) windows, plan=\(snap.planLabel ?? "nil"))", category: "store")
+        case .needsAuth(let msg):
+            QuotaLogger.warning("\(name) needsAuth: \(msg)", category: "store")
+        case .cliMissing(let hint):
+            QuotaLogger.warning("\(name) cliMissing: \(hint)", category: "store")
+        case .error(let msg):
+            QuotaLogger.error("\(name) error: \(msg)", category: "store")
+        case .idle, .loading:
+            break
+        }
+    }
+
     public func loadAnalytics(
         timeRange: DashboardTimeRange,
         providerFilter: ProviderFilter,
-        modelFilter: String? = nil
+        modelFilter: String? = nil,
+        forceRescan: Bool = false
     ) async {
-        isLoadingAnalytics = true
-        let scanner = tokenScanner
         let currentNow = Date()
         let cutoff = currentNow.addingTimeInterval(-timeRange.durationSeconds)
 
-        let result = await Task.detached(priority: .userInitiated) {
-            let tokenEvents = scanner.scanEvents(since: cutoff)
-            return DashboardAnalyticsEngine.buildAnalytics(
-                tokenEvents: tokenEvents,
+        // Reuse in-memory scanned token events when switching tabs, time ranges, or models
+        // so the UI transitions instantaneously without flashing loading indicators.
+        if !forceRescan,
+           let cachedEvents = cachedTokenEvents,
+           let cachedCutoff = cachedTokenCutoff,
+           cachedCutoff <= cutoff {
+            let filteredEvents = cachedEvents.filter { $0.timestamp >= cutoff }
+            self.analytics = DashboardAnalyticsEngine.buildAnalytics(
+                tokenEvents: filteredEvents,
                 probeSamples: [],
                 timeRange: timeRange,
                 providerFilter: providerFilter,
                 modelFilter: modelFilter,
                 now: currentNow
             )
+            return
+        }
+
+        isLoadingAnalytics = true
+        let scanner = tokenScanner
+        // Scan the full 30-day window once so switching between Day / Week / Month is instant
+        let scanCutoff = currentNow.addingTimeInterval(-DashboardTimeRange.days30.durationSeconds)
+
+        let scannedEvents = await Task.detached(priority: .userInitiated) {
+            scanner.scanEvents(since: scanCutoff)
         }.value
 
-        self.analytics = result
+        self.cachedTokenEvents = scannedEvents
+        self.cachedTokenCutoff = scanCutoff
+
+        let filteredEvents = scannedEvents.filter { $0.timestamp >= cutoff }
+        self.analytics = DashboardAnalyticsEngine.buildAnalytics(
+            tokenEvents: filteredEvents,
+            probeSamples: [],
+            timeRange: timeRange,
+            providerFilter: providerFilter,
+            modelFilter: modelFilter,
+            now: currentNow
+        )
         self.isLoadingAnalytics = false
     }
 
     // MARK: - Menu Bar Weekly Watermark Indicator
 
     /// Returns the Green / Yellow / Red weekly watermark level for `settings.selectedProvider`,
-    /// or `nil` when the indicator option is turned off or weekly usage has not loaded yet.
+    /// or `nil` when the indicator option is turned off, the selected provider is disabled, or weekly usage has not loaded yet.
     /// Watermarks (remaining %):
     /// - Green (`.normal`): > 25% remaining (< 75% used)
     /// - Yellow (`.warning`): 11% – 25% remaining (75% – 89% used)
     /// - Red (`.critical`): <= 10% remaining (>= 90% used)
     public var selectedWeeklyWatermark: QuotaAlertLevel? {
         guard settings.showWeeklyIndicator else { return nil }
+        guard settings.isProviderEnabled(settings.selectedProvider) else { return nil }
         guard let used = snapshots[settings.selectedProvider]?.peakWeeklyUsedPercent else {
             return nil
         }
         if used >= 90 { return .critical }
         if used >= 75 { return .warning }
         return .normal
+    }
+
+    // MARK: - Launch at Login (SMAppService)
+
+    private static func readLaunchAtLoginStatus() -> Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    public func refreshLaunchAtLoginStatus() {
+        launchAtLoginEnabled = Self.readLaunchAtLoginStatus()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) throws {
+        if enabled {
+            try SMAppService.mainApp.register()
+        } else {
+            try SMAppService.mainApp.unregister()
+        }
+        launchAtLoginEnabled = Self.readLaunchAtLoginStatus()
+        QuotaLogger.info("Launch at Login set to \(launchAtLoginEnabled)", category: "settings")
     }
 
     // MARK: - Onboarding / Auth Actions
@@ -144,12 +382,27 @@ public final class QuotaStore: ObservableObject {
 
     public func openAgyAppOrLogin() {
         let appURL = URL(fileURLWithPath: "/Applications/Antigravity.app")
-        if BinaryLocator.findAgy(customPath: settings.customAgyPath) != nil {
-            let path = BinaryLocator.findAgy(customPath: settings.customAgyPath) ?? "~/.local/bin/agy"
+        if let path = BinaryLocator.findAgy(customPath: settings.customAgyPath) {
+            QuotaLogger.info("User triggered manual agy sign-in in Terminal: \(path)", category: "auth")
             runCommandInTerminalApp(path)
         } else if FileManager.default.fileExists(atPath: appURL.path) {
+            QuotaLogger.info("User triggered manual Antigravity.app launch for sign-in", category: "auth")
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
         }
+    }
+
+    public func openLogFile() {
+        QuotaLogger.ensureLogFileExists()
+        NSWorkspace.shared.open(QuotaLogger.logFileURL)
+    }
+
+    public func revealLogFileInFinder() {
+        QuotaLogger.ensureLogFileExists()
+        NSWorkspace.shared.activateFileViewerSelecting([QuotaLogger.logFileURL])
+    }
+
+    public func clearLogs() {
+        QuotaLogger.clearLogs()
     }
 
     public func openChatGPTApp() {
@@ -208,8 +461,8 @@ public final class QuotaStore: ObservableObject {
             switch incoming.status {
             case .needsAuth(let message):
                 retained.refreshWarning = message
-            case .error:
-                retained.refreshWarning = "Refresh failed (auth may be outdated or temporary error)."
+            case .error(let message):
+                retained.refreshWarning = Self.conciseErrorWarning(from: message)
             case .cliMissing(let installHint):
                 retained.refreshWarning = installHint
             default:
@@ -219,6 +472,18 @@ public final class QuotaStore: ObservableObject {
         }
 
         return incoming
+    }
+
+    public nonisolated static func conciseErrorWarning(from rawMessage: String) -> String {
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Refresh failed (temporary error). Retrying automatically."
+        }
+        let lower = trimmed.lowercased()
+        if lower.contains("error sending request") || lower.contains("network") || lower.contains("connection") {
+            return "Network error fetching usage. Retrying automatically."
+        }
+        return trimmed
     }
 
     private func startClockTimer() {

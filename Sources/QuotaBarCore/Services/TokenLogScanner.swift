@@ -13,7 +13,7 @@ public final class TokenLogScanner: @unchecked Sendable {
     private var fileCache: [String: CachedFile] = [:]
 
     private let codexSessionsRoot: URL
-    private let antigravityBrainRoot: URL
+    private let antigravityBrainRoots: [URL]
 
     public init(
         codexSessionsRoot: URL? = nil,
@@ -23,10 +23,20 @@ public final class TokenLogScanner: @unchecked Sendable {
         self.codexSessionsRoot = codexSessionsRoot ?? home
             .appendingPathComponent(".codex", isDirectory: true)
             .appendingPathComponent("sessions", isDirectory: true)
-        self.antigravityBrainRoot = antigravityBrainRoot ?? home
-            .appendingPathComponent(".gemini", isDirectory: true)
-            .appendingPathComponent("antigravity", isDirectory: true)
-            .appendingPathComponent("brain", isDirectory: true)
+        if let customBrainRoot = antigravityBrainRoot {
+            self.antigravityBrainRoots = [customBrainRoot]
+        } else {
+            self.antigravityBrainRoots = [
+                home
+                    .appendingPathComponent(".gemini", isDirectory: true)
+                    .appendingPathComponent("antigravity", isDirectory: true)
+                    .appendingPathComponent("brain", isDirectory: true),
+                home
+                    .appendingPathComponent(".gemini", isDirectory: true)
+                    .appendingPathComponent("antigravity-cli", isDirectory: true)
+                    .appendingPathComponent("brain", isDirectory: true)
+            ]
+        }
     }
 
     /// Scans Codex and Antigravity local logs modified within `lookbackDays` and returns all token events sorted by timestamp.
@@ -72,39 +82,41 @@ public final class TokenLogScanner: @unchecked Sendable {
         return results
     }
 
-    // MARK: - Antigravity Scanner (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl)
+    // MARK: - Antigravity Scanner (~/.gemini/antigravity{,-cli}/brain/*/.system_generated/logs/transcript.jsonl)
 
     private func scanAntigravityTranscripts(since cutoffDate: Date) -> [TokenUsageEvent] {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: antigravityBrainRoot.path) else { return [] }
-        guard let convDirs = try? fm.contentsOfDirectory(
-            at: antigravityBrainRoot,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         var results: [TokenUsageEvent] = []
 
-        for convDir in convDirs {
-            let transcriptURL = convDir
-                .appendingPathComponent(".system_generated", isDirectory: true)
-                .appendingPathComponent("logs", isDirectory: true)
-                .appendingPathComponent("transcript.jsonl")
-
-            guard let values = try? transcriptURL.resourceValues(forKeys: keys),
-                  values.isRegularFile == true,
-                  let mtime = values.contentModificationDate else {
+        for brainRoot in antigravityBrainRoots {
+            guard fm.fileExists(atPath: brainRoot.path) else { continue }
+            guard let convDirs = try? fm.contentsOfDirectory(
+                at: brainRoot,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else {
                 continue
             }
-            if mtime < cutoffDate { continue }
-            let size = UInt64(values.fileSize ?? 0)
-            let events = loadOrParse(url: transcriptURL, mtime: mtime, size: size) { content in
-                Self.parseAntigravityTranscriptContent(content)
+
+            for convDir in convDirs {
+                let transcriptURL = convDir
+                    .appendingPathComponent(".system_generated", isDirectory: true)
+                    .appendingPathComponent("logs", isDirectory: true)
+                    .appendingPathComponent("transcript.jsonl")
+
+                guard let values = try? transcriptURL.resourceValues(forKeys: keys),
+                      values.isRegularFile == true,
+                      let mtime = values.contentModificationDate else {
+                    continue
+                }
+                if mtime < cutoffDate { continue }
+                let size = UInt64(values.fileSize ?? 0)
+                let events = loadOrParse(url: transcriptURL, mtime: mtime, size: size) { content in
+                    Self.parseAntigravityTranscriptContent(content)
+                }
+                results.append(contentsOf: events)
             }
-            results.append(contentsOf: events)
         }
         return results
     }

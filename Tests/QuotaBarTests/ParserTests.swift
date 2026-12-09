@@ -130,6 +130,51 @@ struct ParserTests {
         }
     }
 
+    @Test("Detects current agy v1.5.21 unauthenticated models output and interactive OAuth/code prompts")
+    func agyAuthDetection() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Non-interactive `agy models` auth pre-check
+        let unauthModels = """
+        Fetching available models...
+        Error: Please sign in to view available models. Launch the CLI without arguments to sign in.
+        """
+        #expect(AntigravityProvider.isModelsOutputUnauthenticated(unauthModels) == true)
+
+        let authModels = """
+        Fetching available models...
+        - gemini-4-neon
+        - claude-sonnet
+        """
+        #expect(AntigravityProvider.isModelsOutputUnauthenticated(authModels) == false)
+
+        // 2. Interactive login method selector (Google OAuth / Google Cloud project)
+        let loginPicker = """
+        Welcome to Antigravity CLI
+        Select your login method:
+        > Google OAuth
+          Use a Google Cloud project
+        """
+        let pickerSnap = AntigravityProvider.parseUsageOutput(loginPicker, binaryPath: "~/.local/bin/agy", now: now)
+        if case .needsAuth = pickerSnap.status {
+            // Expected
+        } else {
+            Issue.record("Expected .needsAuth for login picker, got \(pickerSnap.status)")
+        }
+
+        // 3. Authorization code paste prompt
+        let codePrompt = """
+        Open the URL in your browser and paste the authorization code below:
+        Enter the code:
+        """
+        let codeSnap = AntigravityProvider.parseUsageOutput(codePrompt, binaryPath: "~/.local/bin/agy", now: now)
+        if case .needsAuth = codeSnap.status {
+            // Expected
+        } else {
+            Issue.record("Expected .needsAuth for code paste prompt, got \(codeSnap.status)")
+        }
+    }
+
     @Test("Retains last usage on refresh failure with warning and clears warning on next success")
     func resilientRefreshMergeLifecycle() {
         let t1 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -167,6 +212,30 @@ struct ParserTests {
         #expect(mergedAfterRecovery.status == .ready)
         #expect(mergedAfterRecovery.windows[0].remainingPercent == 11)
         #expect(mergedAfterRecovery.refreshWarning == nil)
+
+        // 3. Transient network error preserves non-auth warning text (does not falsely report auth failure)
+        let netErr = ProviderSnapshot(
+            provider: .codex,
+            status: .error(message: "failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)"),
+            updatedAt: t1.addingTimeInterval(900)
+        )
+        let mergedAfterNetErr = QuotaStore.mergeSnapshot(previous: mergedAfterRecovery, incoming: netErr)
+        #expect(mergedAfterNetErr.status == .ready)
+        #expect(mergedAfterNetErr.refreshWarning == "Network error fetching usage. Retrying automatically.")
+        #expect(mergedAfterNetErr.refreshWarning?.lowercased().contains("auth") == false)
+    }
+
+    @Test("Exponential backoff scales 15s -> 30s -> 60s -> 120s -> 240s -> capped")
+    func exponentialBackoffSchedule() {
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 0, maxIntervalSeconds: 900) == 0)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 1, maxIntervalSeconds: 900) == 15)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 2, maxIntervalSeconds: 900) == 30)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 3, maxIntervalSeconds: 900) == 60)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 4, maxIntervalSeconds: 900) == 120)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 5, maxIntervalSeconds: 900) == 240)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 6, maxIntervalSeconds: 900) == 300)
+        // Respects smaller poll interval cap (e.g. 2m = 120s)
+        #expect(QuotaStore.retryBackoffSeconds(forFailureCount: 5, maxIntervalSeconds: 120) == 120)
     }
 
     @Test("BinaryLocator honors custom path -> PATH priority and skips IDE GUI launchers for agy")
