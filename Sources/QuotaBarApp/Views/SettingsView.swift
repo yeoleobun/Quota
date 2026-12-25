@@ -11,6 +11,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var updateMessage: String? = nil
     @Published var draftPaths: [ProviderID: String] = [:]
     @Published var detectedPaths: [ProviderID: String?] = [:]
+    @Published var providerRefreshRotations: [ProviderID: Double] = [:]
 
     func sync(with store: QuotaStore) {
         store.refreshLaunchAtLoginStatus()
@@ -65,14 +66,15 @@ struct SettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: DashboardTheme.sectionSpacing) {
                 agentsSection
                 generalSection
                 loggingSection
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 28)
+            .padding(.horizontal, DashboardTheme.pageHorizontalPadding)
+            .padding(.top, DashboardTheme.pageTopPadding)
+            .padding(.bottom, DashboardTheme.pageBottomPadding)
+            .stableOverlayScrollIndicators()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -85,17 +87,11 @@ struct SettingsView: View {
 
     private var agentsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("AGENTS")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .tracking(0.4)
-                Spacer()
+            DashboardSectionHeader("AGENTS") {
                 Text("\(store.settings.activeProviders.count) of \(ProviderID.allCases.count) enabled")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 4)
 
             VStack(spacing: 12) {
                 ForEach(store.settings.providerOrder) { provider in
@@ -109,11 +105,7 @@ struct SettingsView: View {
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("GENERAL")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.4)
-                .padding(.horizontal, 4)
+            DashboardSectionHeader("GENERAL")
 
             VStack(spacing: 0) {
                 // Refresh Interval
@@ -210,11 +202,7 @@ struct SettingsView: View {
                     updateActionButton
                 }
             }
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-            )
+            .dashboardCard()
         }
     }
 
@@ -222,11 +210,7 @@ struct SettingsView: View {
 
     private var loggingSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("LOGGING")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .tracking(0.4)
-                .padding(.horizontal, 4)
+            DashboardSectionHeader("LOGGING")
 
             VStack(spacing: 0) {
                 // Enable File Logging
@@ -338,11 +322,7 @@ struct SettingsView: View {
                     }
                 }
             }
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-            )
+            .dashboardCard()
         }
     }
 
@@ -352,14 +332,12 @@ struct SettingsView: View {
         HStack(spacing: 12) {
             content()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, DashboardTheme.rowHorizontalPadding)
+        .padding(.vertical, DashboardTheme.rowVerticalPadding)
     }
 
     private var rowDivider: some View {
-        Divider()
-            .opacity(0.45)
-            .padding(.leading, 16)
+        DashboardDivider(leadingInset: DashboardTheme.rowHorizontalPadding)
     }
 
     private var updateSubtitle: String {
@@ -447,38 +425,35 @@ private struct AgentConfigCard: View {
     }
 
     private var accentColor: Color {
-        provider == .codex
-            ? Color(red: 0.14, green: 0.68, blue: 0.46)
-            : Color(red: 0.25, green: 0.47, blue: 0.96)
+        provider.accentColor
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Top Row: Icon + Name + Status Pill + Enable Toggle
+            // Top Row: Icon + Name + Plan/Status + Refresh + Enable Toggle
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isEnabled ? accentColor.opacity(0.14) : Color.primary.opacity(0.06))
                         .frame(width: 32, height: 32)
-                    Image(systemName: provider == .codex ? "terminal.fill" : "sparkles")
+                    Image(systemName: provider.iconName)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(isEnabled ? accentColor : .secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Text(provider.displayName)
                             .font(.subheadline.weight(.semibold))
 
-                        statusBadge
-
                         if isEnabled, let plan = snapshot.planLabel, !plan.isEmpty {
-                            Text(plan)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(accentColor)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(accentColor.opacity(0.12), in: Capsule())
+                            DashboardPlanTag(text: plan)
+                        }
+
+                        if let status = inlineStatusText {
+                            Text("· \(status.label)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(status.color)
                         }
                     }
 
@@ -508,18 +483,21 @@ private struct AgentConfigCard: View {
                 Spacer()
 
                 if isEnabled {
-                    Button {
+                    DashboardRefreshButton(
+                        height: DashboardTheme.inlineControlHeight,
+                        cornerRadius: DashboardTheme.inlineCornerRadius,
+                        isDisabled: store.isRefreshing,
+                        helpText: "Refresh \(provider.displayName) status",
+                        rotation: Binding(
+                            get: { viewModel.providerRefreshRotations[provider] ?? 0 },
+                            set: { viewModel.providerRefreshRotations[provider] = $0 }
+                        )
+                    ) {
                         Task {
                             await store.refreshProvider(provider)
                             viewModel.refreshDetectedPath(for: provider, store: store)
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .medium))
                     }
-                    .buttonStyle(SubtlePillButtonStyle(height: 26, horizontalPadding: 0, minWidth: 26, cornerRadius: 7))
-                    .disabled(store.isRefreshing)
-                    .help("Refresh \(provider.displayName) status")
                 }
 
                 Toggle("", isOn: Binding(
@@ -532,7 +510,7 @@ private struct AgentConfigCard: View {
             }
 
             if isEnabled {
-                Divider().opacity(0.45)
+                DashboardDivider()
 
                 // Auth / Error Warning Banner with inline resolution action
                 if let issue = activeIssue {
@@ -551,7 +529,7 @@ private struct AgentConfigCard: View {
                         Button(issue.actionTitle) {
                             handleIssueAction(issue.action)
                         }
-                        .buttonStyle(AccentPillButtonStyle(tint: issue.isWarning ? .orange : accentColor, height: 26, horizontalPadding: 11, cornerRadius: 7))
+                        .buttonStyle(AccentPillButtonStyle(tint: issue.isWarning ? .orange : accentColor))
                     }
                     .padding(10)
                     .background((issue.isWarning ? Color.orange : Color.red).opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -578,27 +556,23 @@ private struct AgentConfigCard: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField(
-                            detectedPath ?? "Auto-detect from PATH",
-                            text: draftPathBinding
+                        DashboardPillTextField(
+                            placeholder: detectedPath ?? "Auto-detect from PATH",
+                            text: draftPathBinding,
+                            onSubmit: { commitPath() }
                         )
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit {
-                            commitPath()
-                        }
 
                         if currentDraftPath.trimmingCharacters(in: .whitespacesAndNewlines) != store.settings.customPath(for: provider) {
                             Button("Apply") {
                                 commitPath()
                             }
-                            .buttonStyle(AccentPillButtonStyle(tint: accentColor, height: 26, horizontalPadding: 11, cornerRadius: 7))
+                            .buttonStyle(AccentPillButtonStyle(tint: accentColor))
                         }
 
                         Button("Browse…") {
                             browseForBinary()
                         }
-                        .buttonStyle(SubtlePillButtonStyle(height: 26, horizontalPadding: 10, cornerRadius: 7))
+                        .buttonStyle(SubtlePillButtonStyle())
 
                         if !store.settings.customPath(for: provider).isEmpty || !currentDraftPath.isEmpty {
                             Button("Auto") {
@@ -606,7 +580,7 @@ private struct AgentConfigCard: View {
                                 store.updateCustomPath("", for: provider)
                                 viewModel.refreshDetectedPath(for: provider, store: store)
                             }
-                            .buttonStyle(SubtlePillButtonStyle(height: 26, horizontalPadding: 10, cornerRadius: 7))
+                            .buttonStyle(SubtlePillButtonStyle())
                             .help("Reset to automatic CLI detection")
                         }
                     }
@@ -614,11 +588,7 @@ private struct AgentConfigCard: View {
             }
         }
         .padding(16)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
+        .dashboardCard()
     }
 
     // MARK: - Status & Auth Helpers
@@ -693,37 +663,22 @@ private struct AgentConfigCard: View {
         }
     }
 
-    @ViewBuilder
-    private var statusBadge: some View {
-        let (label, color): (String, Color) = {
-            guard isEnabled else { return ("Disabled", .secondary) }
-            switch snapshot.status {
-            case .ready where snapshot.refreshWarning == nil:
-                return ("Connected", .green)
-            case .ready:
-                return ("Warning", .orange)
-            case .needsAuth:
-                return ("Auth Required", .red)
-            case .cliMissing:
-                return ("CLI Missing", .orange)
-            case .error:
-                return ("Error", .orange)
-            case .idle, .loading:
-                return ("Checking…", .secondary)
-            }
-        }()
-
-        HStack(spacing: 4) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(color)
+    private var inlineStatusText: (label: String, color: Color)? {
+        guard isEnabled else { return nil }
+        switch snapshot.status {
+        case .ready where snapshot.refreshWarning == nil:
+            return nil
+        case .ready:
+            return ("Warning", .orange)
+        case .needsAuth:
+            return ("Auth Required", .red)
+        case .cliMissing:
+            return ("CLI Missing", .orange)
+        case .error:
+            return ("Error", .orange)
+        case .idle, .loading:
+            return ("Checking…", .secondary)
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 2)
-        .background(color.opacity(0.12), in: Capsule())
     }
 
     private func handleIssueAction(_ action: IssueAction) {

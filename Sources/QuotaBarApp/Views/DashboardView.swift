@@ -30,8 +30,9 @@ final class DashboardViewModel: ObservableObject {
     var reloadToken: Int = 0
     /// Currently hovered bar index for floating tooltip & spotlight.
     @Published var hoveredIndex: Int? = nil
-    /// Refresh icon rotation angle.
+    /// Refresh icon rotation angles for Usage & Settings toolbar buttons.
     @Published var refreshRotation: Double = 0.0
+    @Published var settingsRefreshRotation: Double = 0.0
     /// True only while a user-initiated disk rescan is in flight.
     @Published var isManualRescanning: Bool = false
     let settingsViewModel = SettingsViewModel()
@@ -51,15 +52,14 @@ final class DashboardViewModel: ObservableObject {
 struct DashboardView: View {
     @ObservedObject var store: QuotaStore
     @ObservedObject var viewModel: DashboardViewModel
+    @Namespace private var providerPillNamespace
 
     private var analytics: DashboardAnalytics {
         store.analytics
     }
 
     private var accentColor: Color {
-        viewModel.selectedProvider == .codex
-            ? Color(red: 0.14, green: 0.68, blue: 0.46)
-            : Color(red: 0.25, green: 0.47, blue: 0.96)
+        viewModel.selectedProvider.accentColor
     }
 
     private var accentGradient: LinearGradient {
@@ -73,7 +73,7 @@ struct DashboardView: View {
     var body: some View {
         VStack(spacing: 0) {
             tabBarHeader
-            Divider().opacity(0.45)
+            DashboardDivider()
 
             switch viewModel.selectedSection {
             case .usage:
@@ -195,37 +195,31 @@ struct DashboardView: View {
                     )
 
                     // Fixed-size non-blinking Refresh Button matching toolbar pill height & surface
-                    Button {
+                    DashboardRefreshButton(
+                        height: DashboardTheme.toolbarControlHeight,
+                        cornerRadius: DashboardTheme.toolbarCornerRadius,
+                        isDisabled: viewModel.isManualRescanning,
+                        helpText: "Rescan local token logs",
+                        rotation: $viewModel.refreshRotation
+                    ) {
                         guard !viewModel.isManualRescanning else { return }
-                        withAnimation(.easeInOut(duration: 0.55)) {
-                            viewModel.refreshRotation += 360
-                        }
                         Task {
                             viewModel.isManualRescanning = true
                             await reload(animated: true, forceRescan: true)
                             viewModel.isManualRescanning = false
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .medium))
-                            .rotationEffect(.degrees(viewModel.refreshRotation))
                     }
-                    .buttonStyle(SubtlePillButtonStyle(height: 30, horizontalPadding: 0, minWidth: 30, cornerRadius: 8))
-                    .help("Rescan local token logs")
                 } else if viewModel.selectedSection == .settings {
-                    Button {
+                    DashboardRefreshButton(
+                        title: store.isRefreshing ? "Refreshing…" : "Refresh Agents",
+                        height: DashboardTheme.toolbarControlHeight,
+                        cornerRadius: DashboardTheme.toolbarCornerRadius,
+                        isDisabled: store.isRefreshing || store.settings.activeProviders.isEmpty,
+                        helpText: "Poll all enabled agents now",
+                        rotation: $viewModel.settingsRefreshRotation
+                    ) {
                         Task { await store.refreshAll() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11.5, weight: .medium))
-                            Text(store.isRefreshing ? "Refreshing…" : "Refresh Agents")
-                                .font(.system(size: 12, weight: .medium))
-                        }
                     }
-                    .buttonStyle(SubtlePillButtonStyle(height: 30, horizontalPadding: 11, cornerRadius: 8))
-                    .disabled(store.isRefreshing || store.settings.activeProviders.isEmpty)
-                    .help("Poll all enabled agents now")
                 }
             }
             .padding(.horizontal, 18)
@@ -238,7 +232,7 @@ struct DashboardView: View {
 
     private var reportCanvas: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: DashboardTheme.sectionSpacing) {
                 if store.settings.activeProviders.isEmpty {
                     noEnabledAgentsCard
                 } else {
@@ -247,9 +241,10 @@ struct DashboardView: View {
                     modelsReportCard
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 18)
-            .padding(.bottom, 24)
+            .padding(.horizontal, DashboardTheme.pageHorizontalPadding)
+            .padding(.top, DashboardTheme.pageTopPadding)
+            .padding(.bottom, DashboardTheme.pageBottomPadding)
+            .stableOverlayScrollIndicators()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -259,16 +254,13 @@ struct DashboardView: View {
         HStack(spacing: 12) {
             HStack(spacing: 4) {
                 ForEach(store.settings.activeProviders) { provider in
-                    let tabAccent = provider == .codex
-                        ? Color(red: 0.14, green: 0.68, blue: 0.46)
-                        : Color(red: 0.25, green: 0.47, blue: 0.96)
                     ProviderTabButton(
                         provider: provider,
                         snapshot: store.snapshot(for: provider),
                         isSelected: viewModel.selectedProvider == provider,
-                        accent: tabAccent
+                        namespace: providerPillNamespace
                     ) {
-                        withAnimation(.snappy(duration: 0.22)) {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
                             viewModel.selectedProvider = provider
                         }
                     }
@@ -302,17 +294,13 @@ struct DashboardView: View {
                     viewModel.selectedSection = .settings
                 }
             }
-            .buttonStyle(AccentPillButtonStyle(height: 30, horizontalPadding: 14, cornerRadius: 8))
+            .buttonStyle(AccentPillButtonStyle(height: DashboardTheme.toolbarControlHeight, horizontalPadding: 14, cornerRadius: DashboardTheme.toolbarCornerRadius))
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 64)
         .padding(.horizontal, 24)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
+        .dashboardCard()
     }
 
     // MARK: - Main Report Card (Hero Stat + Bottom-Up Bar Chart + Composition Bar)
@@ -384,7 +372,7 @@ struct DashboardView: View {
 
             // Clean Token Composition Proportion Bar (Input / Cached / Output)
             if analytics.totalTokens > 0 {
-                Divider().opacity(0.45)
+                DashboardDivider()
                 TokenCompositionStrip(
                     uncachedInput: analytics.totalUncachedInputTokens,
                     cachedInput: analytics.totalCachedInputTokens,
@@ -394,23 +382,14 @@ struct DashboardView: View {
             }
         }
         .padding(20)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
+        .dashboardCard()
     }
 
     // MARK: - Apple Settings–Style "Models" Grouped Report List
 
     private var modelsReportCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("MODELS USED")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .tracking(0.4)
-                Spacer()
+            DashboardSectionHeader("MODELS USED") {
                 if viewModel.selectedModel != nil {
                     Button("Show All") {
                         viewModel.selectedModel = nil
@@ -420,7 +399,6 @@ struct DashboardView: View {
                     .foregroundStyle(accentColor)
                 }
             }
-            .padding(.horizontal, 4)
 
             if store.isLoadingAnalytics && analytics.modelSummaries.isEmpty {
                 ModelsLoadingSkeletonView()
@@ -432,11 +410,7 @@ struct DashboardView: View {
                     Spacer()
                 }
                 .padding(16)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-                )
+                .dashboardCard()
             } else {
                 let maxModelTokens = max(1, analytics.modelSummaries.first?.totalTokens ?? 1)
                 VStack(spacing: 0) {
@@ -483,25 +457,19 @@ struct DashboardView: View {
                                     .foregroundStyle(.primary)
                                     .frame(width: 68, alignment: .trailing)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, DashboardTheme.rowHorizontalPadding)
+                            .padding(.vertical, DashboardTheme.rowVerticalPadding)
                             .background(isSelected ? accentColor.opacity(0.09) : Color.clear)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
                         if idx < analytics.modelSummaries.count - 1 {
-                            Divider()
-                                .opacity(0.45)
-                                .padding(.leading, 44)
+                            DashboardDivider(leadingInset: 46)
                         }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-                )
+                .dashboardCard()
             }
         }
     }
@@ -941,21 +909,15 @@ private struct ModelsLoadingSkeletonView: View {
                             .fill(Color.primary.opacity(pulse))
                             .frame(width: 48, height: 10)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .padding(.horizontal, DashboardTheme.rowHorizontalPadding)
+                    .padding(.vertical, DashboardTheme.rowVerticalPadding)
 
                     if idx < 2 {
-                        Divider()
-                            .opacity(0.4)
-                            .padding(.leading, 44)
+                        DashboardDivider(leadingInset: 46)
                     }
                 }
             }
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-            )
+            .dashboardCard()
         }
     }
 }
@@ -966,39 +928,34 @@ private struct ProviderTabButton: View {
     let provider: ProviderID
     let snapshot: ProviderSnapshot
     let isSelected: Bool
-    let accent: Color
+    let namespace: Namespace.ID
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: provider == .codex ? "terminal.fill" : "sparkles")
+                Image(systemName: provider.iconName)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(isSelected ? accent : .secondary)
+                    .foregroundStyle(isSelected ? provider.accentColor : .secondary)
 
                 Text(provider.displayName)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? .primary : .secondary)
 
                 if let plan = snapshot.planLabel, !plan.isEmpty {
-                    Text(plan)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isSelected ? accent : .secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            (isSelected ? accent : Color.secondary).opacity(0.12),
-                            in: Capsule()
-                        )
+                    DashboardPlanTag(text: plan)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(
-                isSelected ? Color(nsColor: .controlBackgroundColor) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-            )
-            .shadow(color: isSelected ? .black.opacity(0.08) : .clear, radius: 2, x: 0, y: 1)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .shadow(color: .black.opacity(0.08), radius: 2, x: 0, y: 1)
+                        .matchedGeometryEffect(id: "activeProviderPill", in: namespace)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
